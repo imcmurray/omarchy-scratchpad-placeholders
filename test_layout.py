@@ -5,8 +5,13 @@ Runs against fake hyprctl data, so it touches neither a live Hyprland nor the
 files under ~/.config. Run it with: python3 test_layout.py
 """
 
+import contextlib
 import copy
 import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
 
 import layout
 
@@ -65,7 +70,7 @@ class Fake:
     self.orig = {k: getattr(layout, k) for k in
                  ("monitors", "clients", "desktop_entries", "save_remembered",
                   "save_tracker", "remembered", "tracker", "scratchpad_visible",
-                  "tracked_rects")}
+                  "tracked_rects", "state_lock")}
     layout.monitors = lambda: self.mons
     layout.clients = lambda: self.live
     layout.desktop_entries = lambda: []
@@ -73,6 +78,7 @@ class Fake:
     layout.tracker = lambda: {}
     layout.tracked_rects = lambda: dict(self.seen_rects)
     layout.save_tracker = lambda a, r=None: self.seen_rects.update(r or {})
+    layout.state_lock = contextlib.nullcontext
     layout.remembered = lambda: copy.deepcopy(self.saved)
     layout.save_remembered = lambda apps: setattr(self, "saved", copy.deepcopy(apps))
     return self
@@ -507,6 +513,89 @@ with Fake(four, [client(c, centred(r), hex(i)) for i, (c, r) in enumerate(FOUR.i
 # with no baseline yet -- first sync after a restart -- record normally
 with Fake(four, [client(c, r, hex(i)) for i, (c, r) in enumerate(FOUR.items())]) as f:
   check("no baseline yet is not treated as a shift", layout.sync()["shiftedTogether"], False)
+
+# --- a failed Hyprland query must not look like an empty pad ---------------
+
+print("\nfailed queries")
+
+with Fake(apps, []) as f:
+  layout.clients = lambda: None
+  before = copy.deepcopy(f.saved)
+  st = layout.sync()
+  check("a failed client query keeps the saved layout", f.saved, before)
+  check("a failed client query does not invent placeholders", st["placeholders"], [])
+  check("a failed client query is marked", st["queryFailed"], True)
+
+with Fake(apps, []) as f:
+  layout.clients = lambda: None
+  before = copy.deepcopy(f.saved)
+  st = layout.snapshot()
+  check("a failed snapshot keeps the saved layout", f.saved, before)
+  check("a failed snapshot reports the failure", st["queryFailed"], True)
+
+with Fake(apps, []) as f:
+  st = layout.snapshot()
+  check("a real empty pad is a successful snapshot", st["queryFailed"], False)
+  check("a real empty pad clears the saved layout", f.saved, [])
+
+
+# --- forget waits for an in-flight layout write and drops the tracker too --
+
+print("\nlayout lock")
+
+def remember_two():
+  return [app("foot", (12, 38, 800, 600)), app("btop", (900, 38, 800, 600))]
+
+with tempfile.TemporaryDirectory() as tmp:
+  root = Path(tmp)
+  saved_paths = (layout.CONFIG_PATH, layout.STATE_PATH, layout.STATE_LOCK_PATH)
+  layout.CONFIG_PATH = root / "scratchpad.json"
+  layout.STATE_PATH = root / "tracker.json"
+  layout.STATE_LOCK_PATH = root / "state.lock"
+  try:
+    layout.save_remembered(remember_two())
+    layout.save_tracker(
+      {"0x1": "foot", "0x2": "btop"},
+      {"foot": [12, 38, 800, 600], "btop": [900, 38, 800, 600]},
+    )
+    release = threading.Event()
+    holding = threading.Event()
+
+    def hold_and_move():
+      with layout.state_lock():
+        holding.set()
+        release.wait(5)
+        moved = layout.remembered()
+        for item in moved:
+          if item["id"] == "btop":
+            item["x"] = 999
+        layout.save_remembered(moved)
+
+    holder = threading.Thread(target=hold_and_move)
+    holder.start()
+    holding.wait(5)
+    forgotten = {}
+
+    def do_forget():
+      forgotten["code"] = layout.forget("foot")
+
+    worker = threading.Thread(target=do_forget)
+    worker.start()
+    time.sleep(0.2)
+    still_there = [item["id"] for item in layout.remembered()]
+    release.set()
+    worker.join(5)
+    holder.join(5)
+    left = {item["id"]: item["x"] for item in layout.remembered()}
+    tracked = set(layout.tracker().values())
+    check("forget waits until the layout write releases the lock",
+          still_there, ["foot", "btop"])
+    check("forget removes the tile after that write", forgotten.get("code"), 0)
+    check("forget keeps the layout update it waited for", left, {"btop": 999})
+    check("forget drops the tracker entry for the forgotten tile",
+          tracked, {"btop"})
+  finally:
+    layout.CONFIG_PATH, layout.STATE_PATH, layout.STATE_LOCK_PATH = saved_paths
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

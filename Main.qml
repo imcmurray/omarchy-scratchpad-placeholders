@@ -59,13 +59,20 @@ Item {
   // helper turns the duplicate away now, but there is no reason to fire it.
   property var launching: ({})
 
+  // Set when a launch exits without the window taking its tile, so the
+  // caption can offer another try instead of staying on Starting….
+  property var launchFailed: ({})
+  property string launchAttempt: ""
+
   function launchApp(appId) {
-    if (root.launching[appId]) return
+    if (root.launching[appId] || launchProcess.running) return
+    root.clearLaunchFailed(appId)
     var pending = root.launching
     pending[appId] = true
     root.launching = pending
-    Quickshell.execDetached(["python3", root.layoutScript, "launch", appId])
-    refreshSoon.restart()
+    root.launchAttempt = appId
+    launchProcess.running = true
+    launchDeadline.restart()
   }
 
   function clearLaunching(appId) {
@@ -73,6 +80,29 @@ Item {
     var pending = root.launching
     delete pending[appId]
     root.launching = pending
+  }
+
+  function markLaunchFailed(appId) {
+    if (!appId) return
+    var failed = root.launchFailed
+    failed[appId] = true
+    root.launchFailed = failed
+  }
+
+  function clearLaunchFailed(appId) {
+    if (!root.launchFailed[appId]) return
+    var failed = root.launchFailed
+    delete failed[appId]
+    root.launchFailed = failed
+  }
+
+  function finishLaunchAttempt(failed) {
+    var id = root.launchAttempt
+    launchDeadline.stop()
+    launchSettle.stop()
+    root.clearLaunching(id)
+    if (failed) root.markLaunchFailed(id)
+    else root.clearLaunchFailed(id)
   }
 
   function restoreAll() {
@@ -98,6 +128,8 @@ Item {
         stillMissing[next[i].id || next[i].class] = true
       for (var key in root.launching)
         if (!stillMissing[key]) root.clearLaunching(key)
+      for (var failedKey in root.launchFailed)
+        if (!stillMissing[failedKey]) root.clearLaunchFailed(failedKey)
       root.placeholders = next
       root.layoutFrozen = parsed.layoutFrozen === true
       root.hidden = parsed.hidden || []
@@ -148,6 +180,48 @@ Item {
     running: false
     command: ["python3", root.layoutScript, "reveal"]
     onExited: root.refresh()
+  }
+
+  // The helper waits for the window, then exits. A non-zero exit, or an exit
+  // that leaves the tile in place, is a failed attempt: drop Starting… so the
+  // tile can be clicked again. The deadline covers a helper that never exits.
+  Process {
+    id: launchProcess
+    running: false
+    command: ["python3", root.layoutScript, "launch", root.launchAttempt]
+    onExited: function(exitCode) {
+      root.refresh()
+      if (exitCode !== 0) {
+        root.finishLaunchAttempt(true)
+        return
+      }
+      launchSettle.restart()
+    }
+  }
+
+  Timer {
+    id: launchSettle
+    interval: 1000
+    repeat: false
+    onTriggered: {
+      var id = root.launchAttempt
+      var stillMissing = false
+      for (var i = 0; i < root.placeholders.length; i++) {
+        var tile = root.placeholders[i].id || root.placeholders[i].class
+        if (tile === id) stillMissing = true
+      }
+      root.finishLaunchAttempt(stillMissing)
+    }
+  }
+
+  Timer {
+    id: launchDeadline
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      if (launchProcess.running) launchProcess.running = false
+      else if (root.launching[root.launchAttempt]) root.finishLaunchAttempt(true)
+    }
   }
 
   Process {
@@ -347,8 +421,10 @@ Item {
                 width: parent.width
                 text: root.launching[modelData.id || modelData.class]
                       ? "Starting…"
-                      : !modelData.restorable
-                        ? "Can't be started"
+                      : root.launchFailed[modelData.id || modelData.class]
+                        ? "Try again"
+                        : !modelData.restorable
+                          ? "Can't be started"
                         : (modelData.w > 0 && modelData.h > 0)
                           ? modelData.w + " × " + modelData.h
                           : "Start"

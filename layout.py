@@ -23,6 +23,7 @@ WORKSPACE = "special:scratchpad"
 CONFIG_PATH = Path.home() / ".config/omarchy/scratchpad.json"
 STATE_PATH = Path.home() / ".local/state/omarchy/scratchpad-tracker.json"
 LOCK_PATH = Path.home() / ".local/state/omarchy/scratchpad-launch.lock"
+STATE_LOCK_PATH = Path.home() / ".local/state/omarchy/scratchpad-state.lock"
 PLUGIN_DIR = Path(__file__).resolve().parent
 
 MIN_RESTORE_PX = 160
@@ -889,9 +890,39 @@ def merge_app(existing: dict[str, Any], incoming: dict[str, Any], geometry: bool
       existing[key] = incoming[key]
 
 
-def clients() -> list[dict[str, Any]]:
+def clients() -> list[dict[str, Any]] | None:
+  """Windows Hyprland reports, or None when the query failed.
+
+  An empty list means Hyprland answered and nothing is open. A failed query
+  is not that answer: callers must keep the saved layout and skip any restore
+  that depends on knowing which windows are up.
+  """
   payload = hyprctl_json(["clients"])
-  return payload if isinstance(payload, list) else []
+  if not isinstance(payload, list):
+    return None
+  return payload
+
+
+def queried_clients() -> list[dict[str, Any]] | None:
+  found = clients()
+  if not isinstance(found, list):
+    return None
+  return found
+
+
+def status_without_query() -> dict[str, Any]:
+  """Report the saved layout without pretending to know who is on the pad."""
+  apps = remembered()
+  return {
+    "visible": scratchpad_visible(),
+    "liveCount": 0,
+    "layoutFrozen": True,
+    "shiftedTogether": False,
+    "hidden": [],
+    "placeholders": [],
+    "apps": apps[:MAX_APPS],
+    "queryFailed": True,
+  }
 
 
 def scratchpad_visible() -> bool:
@@ -963,8 +994,20 @@ def save_tracker(addresses: dict[str, str], rects: dict[str, list[int]] | None =
 
 
 def sync() -> dict[str, Any]:
+  try:
+    with state_lock():
+      return _sync()
+  except StateLockError:
+    sys.stderr.write("could not lock the scratchpad layout\n")
+    return status_without_query()
+
+
+def _sync() -> dict[str, Any]:
   desktops = desktop_entries()
-  all_clients = clients()
+  all_clients = queried_clients()
+  if all_clients is None:
+    sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
+    return status_without_query()
   live = [c for c in all_clients if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE]
   live_by_addr = {str(c.get("address") or ""): c for c in live if c.get("address")}
   all_by_addr = {str(c.get("address") or ""): c for c in all_clients if c.get("address")}
@@ -979,8 +1022,12 @@ def sync() -> dict[str, Any]:
   if arrived:
     for client in arrived:
       float_on_arrival(client)
+    refreshed = queried_clients()
+    if refreshed is None:
+      sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
+      return status_without_query()
     live = [
-      c for c in clients()
+      c for c in refreshed
       if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE
     ]
     live_by_addr = {str(c.get("address") or ""): c for c in live if c.get("address")}
@@ -1088,12 +1135,28 @@ def sync() -> dict[str, Any]:
     "hidden": hidden[:MAX_APPS],
     "placeholders": placeholders[:MAX_APPS],
     "apps": apps[:MAX_APPS],
+    "queryFailed": False,
   }
 
 
 def snapshot() -> dict[str, Any]:
+  try:
+    with state_lock():
+      return _snapshot()
+  except StateLockError:
+    sys.stderr.write("could not lock the scratchpad layout\n")
+    apps = remembered()
+    return {"ok": False, "apps": apps, "count": len(apps), "queryFailed": True}
+
+
+def _snapshot() -> dict[str, Any]:
   desktops = desktop_entries()
-  live = [c for c in clients() if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE]
+  found = queried_clients()
+  if found is None:
+    sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
+    apps = remembered()
+    return {"ok": False, "apps": apps, "count": len(apps), "queryFailed": True}
+  live = [c for c in found if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE]
   apps: list[dict[str, Any]] = []
   addresses: dict[str, str] = {}
   for client in live:
@@ -1106,7 +1169,7 @@ def snapshot() -> dict[str, Any]:
       addresses[str(client.get("address"))] = app["id"]
   save_remembered(apps)
   save_tracker(addresses)
-  return {"apps": apps, "count": len(apps)}
+  return {"ok": True, "apps": apps, "count": len(apps), "queryFailed": False}
 
 
 def lua_str(value: str) -> str:
@@ -1129,7 +1192,10 @@ def client_class(client: dict[str, Any]) -> str:
 
 
 def find_app_window(cls: str, known_addrs: set[str] | None = None) -> dict[str, Any] | None:
-  matches = [client for client in clients() if client_class(client) == cls]
+  found = queried_clients()
+  if found is None:
+    return None
+  matches = [client for client in found if client_class(client) == cls]
   if known_addrs is not None:
     matches = [client for client in matches if str(client.get("address") or "") not in known_addrs]
   if not matches:
@@ -1188,7 +1254,10 @@ def apply_geometry(client: dict[str, Any], geo: dict[str, Any]) -> None:
 
 
 def client_by_address(addr: str) -> dict[str, Any] | None:
-  return next((c for c in clients() if str(c.get("address") or "") == addr), None)
+  found = queried_clients()
+  if found is None:
+    return None
+  return next((c for c in found if str(c.get("address") or "") == addr), None)
 
 
 def restore_geometry(cls: str, geo: dict[str, Any], known_addrs: set[str]) -> None:
@@ -1228,7 +1297,10 @@ def reassert_layout(exclude_id: str) -> None:
   on whatever the tiler did while the app was gone. Floating a sibling reflows
   the ones still tiled, so make a second pass over anything left out of place.
   """
-  apps, taken = live_pairs()
+  pairs = live_pairs()
+  if pairs is None:
+    return
+  apps, taken = pairs
   targets = []
   for app in apps:
     if app_key(app) == exclude_id:
@@ -1240,7 +1312,10 @@ def reassert_layout(exclude_id: str) -> None:
       targets.append((addr, geo))
   for _ in range(2):
     pending = []
-    by_addr = {str(c.get("address") or ""): c for c in clients()}
+    found = queried_clients()
+    if found is None:
+      return
+    by_addr = {str(c.get("address") or ""): c for c in found}
     for addr, geo in targets:
       client = by_addr.get(addr)
       if client is None or str((client.get("workspace") or {}).get("name") or "") != WORKSPACE:
@@ -1268,6 +1343,41 @@ def exec_rules(app: dict[str, Any]) -> str:
     parts.append(f"size = {{{geo['w']}, {geo['h']}}}")
     parts.append(f"move = {{{local_x}, {local_y}}}")
   return "{ " + ", ".join(parts) + " }"
+
+
+class StateLockError(Exception):
+  """The layout lock could not be taken, so a write must not proceed."""
+
+
+@contextlib.contextmanager
+def state_lock() -> Any:
+  """Serialize a full read-modify-write of the saved layout and its tracker.
+
+  sync, snapshot, and forget each replace whole files. Two of those overlapping
+  can put a forgotten tile back or drop a move that landed in between. This
+  lock is held across the read and both writes. It waits, unlike the launch
+  lock, because a forget should apply to the layout sync just saved.
+  """
+  fd = -1
+  try:
+    if not ensure_parent(STATE_LOCK_PATH):
+      raise StateLockError
+    try:
+      fd = os.open(STATE_LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+      fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError as exc:
+      raise StateLockError from exc
+    yield
+  finally:
+    if fd >= 0:
+      try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+      except OSError:
+        pass
+      try:
+        os.close(fd)
+      except OSError:
+        pass
 
 
 @contextlib.contextmanager
@@ -1308,8 +1418,11 @@ def launch_lock() -> Any:
         pass
 
 
-def slot_is_filled(app: dict[str, Any]) -> bool:
-  _, taken = live_pairs()
+def slot_is_filled(app: dict[str, Any]) -> bool | None:
+  pairs = live_pairs()
+  if pairs is None:
+    return None
+  _, taken = pairs
   return app_key(app) in taken
 
 
@@ -1321,7 +1434,11 @@ def restore_one(app: dict[str, Any]) -> bool:
     print(f"no trusted command for {app_id}", file=sys.stderr)
     return False
   cls = restore_class(app)
-  known_addrs = {str(client.get("address") or "") for client in clients() if client.get("address")}
+  found = queried_clients()
+  if found is None:
+    print(f"cannot see windows; not launching {app_id}", file=sys.stderr)
+    return False
+  known_addrs = {str(client.get("address") or "") for client in found if client.get("address")}
   if not dispatch("hl.dsp.exec_cmd(" + lua_str(command) + ", " + exec_rules(app) + ")"):
     return False
   geo = target_geometry(app)
@@ -1344,7 +1461,11 @@ def launch(app_id: str) -> int:
       return 1
     # Starting a slot that already has a window would leave the extra one
     # unmatched, and the next sync would remember it as a slot of its own.
-    if slot_is_filled(app):
+    filled = slot_is_filled(app)
+    if filled is None:
+      print(f"cannot see the scratchpad; not launching {app_id}", file=sys.stderr)
+      return 1
+    if filled:
       print(f"{app_id} is already on the scratchpad", file=sys.stderr)
       return 0
     if not restore_one(app):
@@ -1353,18 +1474,24 @@ def launch(app_id: str) -> int:
   return 0
 
 
-def live_pairs() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+def live_pairs() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
+  found = queried_clients()
+  if found is None:
+    return None
   apps = remembered()
   live = [
-    client for client in clients()
+    client for client in found
     if str((client.get("workspace") or {}).get("name") or "") == WORKSPACE
   ]
   taken, _ = pair_apps(apps, live, tracker())
   return apps, taken
 
 
-def missing_apps() -> list[dict[str, Any]]:
-  apps, taken = live_pairs()
+def missing_apps() -> list[dict[str, Any]] | None:
+  pairs = live_pairs()
+  if pairs is None:
+    return None
+  apps, taken = pairs
   return [app for app in apps if app_key(app) not in taken]
 
 
@@ -1380,6 +1507,9 @@ def restore_all() -> int:
       print("another restore is already running", file=sys.stderr)
       return 1
     pending = missing_apps()
+    if pending is None:
+      print("cannot see the scratchpad; not restoring", file=sys.stderr)
+      return 1
     started: list[str] = []
     skipped: list[str] = []
     for app in pending:
@@ -1397,7 +1527,11 @@ def reveal() -> int:
   if bounds is None:
     print("no monitor to reveal onto", file=sys.stderr)
     return 1
-  apps, taken = live_pairs()
+  pairs = live_pairs()
+  if pairs is None:
+    print("cannot see the scratchpad; not revealing", file=sys.stderr)
+    return 1
+  apps, taken = pairs
   labels = display_labels(apps)
   revealed: list[str] = []
   for app in apps:
@@ -1411,8 +1545,27 @@ def reveal() -> int:
 
 
 def forget(app_id: str) -> int:
-  apps = [app for app in remembered() if app_key(app) != app_id]
-  save_remembered(apps)
+  """Drop one remembered app, and the tracker entry that points at it.
+
+  The config and the tracker are one snapshot. Removing the app without the
+  tracker entry lets the next sync treat the closed window as still known, or
+  the reverse. Both writes happen under the same lock as sync and snapshot,
+  so a layout update cannot land between the read and the write.
+  """
+  try:
+    with state_lock():
+      apps = [app for app in remembered() if app_key(app) != app_id]
+      addresses = {
+        addr: ident for addr, ident in tracker().items() if ident != app_id
+      }
+      rects = {
+        ident: rect for ident, rect in tracked_rects().items() if ident != app_id
+      }
+      save_remembered(apps)
+      save_tracker(addresses, rects)
+  except StateLockError:
+    print("could not lock the scratchpad layout", file=sys.stderr)
+    return 1
   return 0
 
 
