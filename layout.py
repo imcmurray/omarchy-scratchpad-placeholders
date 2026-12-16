@@ -30,6 +30,7 @@ MIN_RESTORE_PX = 160
 MIN_VISIBLE_PX = 48
 MONITORS_TTL_SEC = 1.0
 HYPRCTL_TIMEOUT_SEC = 3
+STATE_LOCK_WAIT_SEC = 2.0
 HYPRCTL_MAX_BYTES = 1_048_576
 DISPATCH_MAX_BYTES = 4096
 CONFIG_MAX_BYTES = 262_144
@@ -994,27 +995,33 @@ def save_tracker(addresses: dict[str, str], rects: dict[str, list[int]] | None =
 
 
 def sync() -> dict[str, Any]:
+  # Hyprland queries stay outside the lock. A status poll must not sit behind
+  # a multi-second compositor call, and a missed lock keeps the files as they
+  # are instead of writing a partial snapshot.
+  observed = _observe()
+  if observed is None:
+    return status_without_query()
   try:
     with state_lock():
-      return _sync()
+      return _commit(observed)
   except StateLockError:
     sys.stderr.write("could not lock the scratchpad layout\n")
     return status_without_query()
 
 
-def _sync() -> dict[str, Any]:
+def _observe() -> dict[str, Any] | None:
   desktops = desktop_entries()
   all_clients = queried_clients()
   if all_clients is None:
     sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
-    return status_without_query()
+    return None
   live = [c for c in all_clients if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE]
   live_by_addr = {str(c.get("address") or ""): c for c in live if c.get("address")}
   all_by_addr = {str(c.get("address") or ""): c for c in all_clients if c.get("address")}
 
-  apps = remembered()
+  # Which new windows to float is a compositor action, so it uses the tracker
+  # as it was before the file lock. The commit below reads the files again.
   last = tracker()
-
   arrived = [
     client for client in live
     if str(client.get("address") or "") not in last and not client.get("floating")
@@ -1025,13 +1032,29 @@ def _sync() -> dict[str, Any]:
     refreshed = queried_clients()
     if refreshed is None:
       sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
-      return status_without_query()
+      return None
     live = [
       c for c in refreshed
       if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE
     ]
     live_by_addr = {str(c.get("address") or ""): c for c in live if c.get("address")}
 
+  return {
+    "desktops": desktops,
+    "live": live,
+    "live_by_addr": live_by_addr,
+    "all_by_addr": all_by_addr,
+    "visible": scratchpad_visible(),
+  }
+
+
+def _commit(observed: dict[str, Any]) -> dict[str, Any]:
+  desktops = observed["desktops"]
+  live = observed["live"]
+  live_by_addr = observed["live_by_addr"]
+  all_by_addr = observed["all_by_addr"]
+  apps = remembered()
+  last = tracker()
   taken, unmatched = pair_apps(apps, live, last)
 
   # A person moves one window at a time. Everything on the pad shifting between
@@ -1128,7 +1151,7 @@ def _sync() -> dict[str, Any]:
       })
 
   return {
-    "visible": scratchpad_visible(),
+    "visible": observed["visible"],
     "liveCount": len(live),
     "layoutFrozen": not layout_whole,
     "shiftedTogether": shifted_together,
@@ -1140,22 +1163,24 @@ def _sync() -> dict[str, Any]:
 
 
 def snapshot() -> dict[str, Any]:
+  found = queried_clients()
+  if found is None:
+    sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
+    apps = remembered()
+    return {"ok": False, "apps": apps, "count": len(apps), "queryFailed": True}
+  # The desktop scan can take over a second. Keep it out of the lock so a
+  # forget is only waiting on the file write.
+  desktops = desktop_entries()
   try:
     with state_lock():
-      return _snapshot()
+      return _snapshot(found, desktops)
   except StateLockError:
     sys.stderr.write("could not lock the scratchpad layout\n")
     apps = remembered()
     return {"ok": False, "apps": apps, "count": len(apps), "queryFailed": True}
 
 
-def _snapshot() -> dict[str, Any]:
-  desktops = desktop_entries()
-  found = queried_clients()
-  if found is None:
-    sys.stderr.write("hyprctl clients failed; kept the saved layout\n")
-    apps = remembered()
-    return {"ok": False, "apps": apps, "count": len(apps), "queryFailed": True}
+def _snapshot(found: list[dict[str, Any]], desktops: list[dict[str, str]]) -> dict[str, Any]:
   live = [c for c in found if str((c.get("workspace") or {}).get("name") or "") == WORKSPACE]
   apps: list[dict[str, Any]] = []
   addresses: dict[str, str] = {}
@@ -1350,23 +1375,34 @@ class StateLockError(Exception):
 
 
 @contextlib.contextmanager
-def state_lock() -> Any:
+def state_lock(wait: float | None = None) -> Any:
   """Serialize a full read-modify-write of the saved layout and its tracker.
 
-  sync, snapshot, and forget each replace whole files. Two of those overlapping
-  can put a forgotten tile back or drop a move that landed in between. This
-  lock is held across the read and both writes. It waits, unlike the launch
-  lock, because a forget should apply to the layout sync just saved.
+  The wait is bounded. A status poll or a forget that cannot take the lock in
+  time leaves the files alone instead of blocking the shell. Hyprland queries
+  happen before this lock, so the wait is only the file update, not a
+  compositor round trip.
   """
   fd = -1
+  limit = STATE_LOCK_WAIT_SEC if wait is None else wait
+  deadline = time.monotonic() + max(0.0, limit)
   try:
     if not ensure_parent(STATE_LOCK_PATH):
       raise StateLockError
     try:
       fd = os.open(STATE_LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-      fcntl.flock(fd, fcntl.LOCK_EX)
     except OSError as exc:
       raise StateLockError from exc
+    while True:
+      try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+      except BlockingIOError:
+        if time.monotonic() >= deadline:
+          raise StateLockError
+        time.sleep(0.02)
+      except OSError as exc:
+        raise StateLockError from exc
     yield
   finally:
     if fd >= 0:

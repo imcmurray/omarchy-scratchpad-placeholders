@@ -51,27 +51,42 @@ Item {
   function toggle() {}
 
   function refresh() {
-    if (!statusProcess.running) statusProcess.running = true
+    if (statusProcess.running) return
+    root.statusToken += 1
+    statusProcess.token = root.statusToken
+    statusProcess.running = true
+    statusDeadline.token = root.statusToken
+    statusDeadline.restart()
   }
 
   // A launch is detached and slow, and the tile stays put until its window
   // exists, so an impatient second click used to start the app twice. The
   // helper turns the duplicate away now, but there is no reason to fire it.
+  // One attempt stays active through the settle timer as well: that timer
+  // used to read whichever id was launched most recently.
   property var launching: ({})
 
   // Set when a launch exits without the window taking its tile, so the
   // caption can offer another try instead of staying on Starting….
   property var launchFailed: ({})
   property string launchAttempt: ""
+  property int launchToken: 0
 
   function launchApp(appId) {
-    if (root.launching[appId] || launchProcess.running) return
+    if (!appId) return
+    if (root.launching[appId] || launchProcess.running || launchSettle.running) return
     root.clearLaunchFailed(appId)
+    root.launchToken += 1
     var pending = root.launching
     pending[appId] = true
     root.launching = pending
     root.launchAttempt = appId
+    launchProcess.attemptId = appId
+    launchProcess.token = root.launchToken
+    launchProcess.command = ["python3", root.layoutScript, "launch", appId]
     launchProcess.running = true
+    launchDeadline.attemptId = appId
+    launchDeadline.token = root.launchToken
     launchDeadline.restart()
   }
 
@@ -96,10 +111,10 @@ Item {
     root.launchFailed = failed
   }
 
-  function finishLaunchAttempt(failed) {
-    var id = root.launchAttempt
-    launchDeadline.stop()
-    launchSettle.stop()
+  function finishLaunchAttempt(id, token, failed) {
+    if (!id || token !== root.launchToken) return
+    if (launchDeadline.token === token) launchDeadline.stop()
+    if (launchSettle.token === token) launchSettle.stop()
     root.clearLaunching(id)
     if (failed) root.markLaunchFailed(id)
     else root.clearLaunchFailed(id)
@@ -113,14 +128,53 @@ Item {
     if (!revealProcess.running) revealProcess.running = true
   }
 
+  // Forget used to spawn a helper on every click. Each one blocked on the
+  // layout lock, so a burst of clicks piled up helpers behind one write.
+  property var forgetQueue: []
+  property string forgetAttempt: ""
+  property int forgetToken: 0
+
   function forgetApp(appId) {
-    Quickshell.execDetached(["python3", root.layoutScript, "forget", appId])
-    refreshSoon.restart()
+    if (!appId || appId === root.forgetAttempt) return
+    for (var i = 0; i < root.forgetQueue.length; i++) {
+      if (root.forgetQueue[i] === appId) return
+    }
+    var queued = []
+    for (var j = 0; j < root.forgetQueue.length; j++)
+      queued.push(root.forgetQueue[j])
+    queued.push(appId)
+    root.forgetQueue = queued
+    root.pumpForget()
   }
 
-  function applyStatus(raw) {
+  function pumpForget() {
+    if (forgetProcess.running || root.forgetQueue.length === 0) return
+    var id = root.forgetQueue[0]
+    var next = []
+    for (var i = 1; i < root.forgetQueue.length; i++)
+      next.push(root.forgetQueue[i])
+    root.forgetQueue = next
+    root.forgetToken += 1
+    root.forgetAttempt = id
+    forgetProcess.attemptId = id
+    forgetProcess.token = root.forgetToken
+    forgetProcess.command = ["python3", root.layoutScript, "forget", id]
+    forgetProcess.running = true
+    forgetDeadline.token = root.forgetToken
+    forgetDeadline.restart()
+  }
+
+  // statusToken identifies the run that is allowed to paint. A run that blows
+  // its deadline is voided, and a failed query is ignored, so neither one
+  // replaces the tiles already on screen.
+  property int statusToken: 0
+  property int statusVoidToken: -1
+
+  function applyStatus(raw, token) {
+    if (token !== root.statusToken || token === root.statusVoidToken) return
     try {
       var parsed = JSON.parse(String(raw || "{}"))
+      if (parsed.queryFailed === true) return
       var next = parsed.placeholders || []
       // a tile whose window has arrived is no longer starting
       var stillMissing = {}
@@ -182,19 +236,56 @@ Item {
     onExited: root.refresh()
   }
 
+  // One forget at a time. A click for an id already queued or running is
+  // dropped, and the next queued id starts when this helper exits.
+  Process {
+    id: forgetProcess
+    property string attemptId: ""
+    property int token: 0
+    running: false
+    command: ["python3", root.layoutScript, "forget", ""]
+    onExited: function(exitCode) {
+      if (token !== root.forgetToken) return
+      forgetDeadline.stop()
+      root.forgetAttempt = ""
+      root.refresh()
+      root.pumpForget()
+    }
+  }
+
+  Timer {
+    id: forgetDeadline
+    interval: 8000
+    repeat: false
+    property int token: 0
+    onTriggered: {
+      if (token !== root.forgetToken || !forgetProcess.running) return
+      forgetProcess.running = false
+    }
+  }
+
   // The helper waits for the window, then exits. A non-zero exit, or an exit
   // that leaves the tile in place, is a failed attempt: drop Starting… so the
   // tile can be clicked again. The deadline covers a helper that never exits.
+  // attemptId is the tile this process started; a later launch must not
+  // retarget the settle timer.
   Process {
     id: launchProcess
+    property string attemptId: ""
+    property int token: 0
     running: false
-    command: ["python3", root.layoutScript, "launch", root.launchAttempt]
+    command: ["python3", root.layoutScript, "launch", ""]
     onExited: function(exitCode) {
+      var id = attemptId
+      var started = token
+      if (started !== root.launchToken) return
       root.refresh()
       if (exitCode !== 0) {
-        root.finishLaunchAttempt(true)
+        root.finishLaunchAttempt(id, started, true)
         return
       }
+      launchSettle.attemptId = id
+      launchSettle.token = started
       launchSettle.restart()
     }
   }
@@ -203,14 +294,18 @@ Item {
     id: launchSettle
     interval: 1000
     repeat: false
+    property string attemptId: ""
+    property int token: 0
     onTriggered: {
-      var id = root.launchAttempt
+      var id = attemptId
+      var started = token
+      if (started !== root.launchToken) return
       var stillMissing = false
       for (var i = 0; i < root.placeholders.length; i++) {
         var tile = root.placeholders[i].id || root.placeholders[i].class
         if (tile === id) stillMissing = true
       }
-      root.finishLaunchAttempt(stillMissing)
+      root.finishLaunchAttempt(id, started, stillMissing)
     }
   }
 
@@ -218,19 +313,42 @@ Item {
     id: launchDeadline
     interval: 20000
     repeat: false
+    property string attemptId: ""
+    property int token: 0
     onTriggered: {
-      if (launchProcess.running) launchProcess.running = false
-      else if (root.launching[root.launchAttempt]) root.finishLaunchAttempt(true)
+      var id = attemptId
+      var started = token
+      if (started !== root.launchToken) return
+      if (launchProcess.running) {
+        launchProcess.running = false
+        return
+      }
+      if (launchSettle.running && launchSettle.token === started) return
+      if (root.launching[id]) root.finishLaunchAttempt(id, started, true)
     }
   }
 
   Process {
     id: statusProcess
+    property int token: 0
     running: false
     command: ["python3", root.layoutScript, "status"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyStatus(text)
+      onStreamFinished: root.applyStatus(text, statusProcess.token)
+    }
+    onExited: statusDeadline.stop()
+  }
+
+  Timer {
+    id: statusDeadline
+    interval: 8000
+    repeat: false
+    property int token: 0
+    onTriggered: {
+      if (token !== statusProcess.token || !statusProcess.running) return
+      root.statusVoidToken = token
+      statusProcess.running = false
     }
   }
 

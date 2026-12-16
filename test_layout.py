@@ -597,5 +597,95 @@ with tempfile.TemporaryDirectory() as tmp:
   finally:
     layout.CONFIG_PATH, layout.STATE_PATH, layout.STATE_LOCK_PATH = saved_paths
 
+
+def hold_lock(release, holding):
+  with layout.state_lock(wait=5):
+    holding.set()
+    release.wait(5)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+  root = Path(tmp)
+  saved_paths = (layout.CONFIG_PATH, layout.STATE_PATH, layout.STATE_LOCK_PATH)
+  saved_wait = layout.STATE_LOCK_WAIT_SEC
+  saved_stubs = {name: getattr(layout, name) for name in
+                 ("clients", "desktop_entries", "scratchpad_visible", "float_on_arrival")}
+  layout.CONFIG_PATH = root / "scratchpad.json"
+  layout.STATE_PATH = root / "tracker.json"
+  layout.STATE_LOCK_PATH = root / "state.lock"
+  layout.STATE_LOCK_WAIT_SEC = 0.15
+  layout.clients = lambda: []
+  layout.desktop_entries = lambda: []
+  layout.scratchpad_visible = lambda: False
+  layout.float_on_arrival = lambda client: client
+  release = threading.Event()
+  holding = threading.Event()
+  holder = threading.Thread(target=hold_lock, args=(release, holding))
+  try:
+    layout.save_remembered(remember_two())
+    layout.save_tracker(
+      {"0x1": "foot", "0x2": "btop"},
+      {"foot": [12, 38, 800, 600], "btop": [900, 38, 800, 600]},
+    )
+    before = [item["id"] for item in layout.remembered()]
+    before_tracked = set(layout.tracker().values())
+    holder.start()
+    acquired = holding.wait(5)
+    check("a contending writer can take the layout lock", acquired, True)
+    if acquired:
+      code = layout.forget("foot")
+      after = [item["id"] for item in layout.remembered()]
+      after_tracked = set(layout.tracker().values())
+      check("a lock timeout makes forget leave the layout alone", code, 1)
+      check("a lock timeout keeps the forgotten tile", after, before)
+      check("a lock timeout keeps the tracker", after_tracked, before_tracked)
+      status = layout.sync()
+      check("a lock timeout keeps sync from writing",
+            [item["id"] for item in layout.remembered()], before)
+      check("a lock timeout reports that the pad could not be read",
+            status["queryFailed"], True)
+  finally:
+    release.set()
+    holder.join(5)
+    layout.CONFIG_PATH, layout.STATE_PATH, layout.STATE_LOCK_PATH = saved_paths
+    layout.STATE_LOCK_WAIT_SEC = saved_wait
+    for name, fn in saved_stubs.items():
+      setattr(layout, name, fn)
+
+with Fake([app("foot", (12, 38, 800, 600))],
+          [client("foot", (12, 38, 800, 600))]) as f:
+  depth = {"n": 0}
+  calls = {"inside": 0, "outside": 0}
+  orig_clients = layout.clients
+  orig_float = layout.float_on_arrival
+
+  def counting_clients():
+    calls["inside" if depth["n"] else "outside"] += 1
+    return orig_clients()
+
+  @contextlib.contextmanager
+  def tracking_lock(wait=None):
+    depth["n"] += 1
+    try:
+      yield
+    finally:
+      depth["n"] -= 1
+
+  layout.clients = counting_clients
+  layout.state_lock = tracking_lock
+  layout.float_on_arrival = lambda client: client
+  recorded = None
+  try:
+    layout.sync()
+    recorded = f.rects().get("foot")
+    layout.snapshot()
+  finally:
+    layout.float_on_arrival = orig_float
+  check("sync asks Hyprland before it takes the layout lock", calls["outside"] > 0, True)
+  check("sync and snapshot do not ask Hyprland while holding the layout lock",
+        calls["inside"], 0)
+  check("sync still records geometry when the lock covers only the write",
+        recorded, (12, 38, 800, 600))
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
