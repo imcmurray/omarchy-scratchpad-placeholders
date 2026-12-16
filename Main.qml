@@ -5,6 +5,7 @@ import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -103,7 +104,7 @@ Item {
       root.opened = parsed.visible === true
                     && (next.length > 0 || root.hidden.length > 0)
     } catch (e) {
-      console.warn("ianm.scratchpad", "bad status", e)
+      console.warn("ianm.scratchpad-placeholders", "bad status", e)
     }
   }
 
@@ -164,7 +165,7 @@ Item {
     visible: root.opened
     // Without this the title, caption and footnote are alpha text on whatever
     // wallpaper happens to be up, and legibility is pot luck.
-    color: Util.alpha(Color.background, 0.62)
+    color: Util.alpha(Commons.Color.background, 0.62)
     anchors { top: true; bottom: true; left: true; right: true }
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omarchy-scratchpad-placeholders"
@@ -180,7 +181,7 @@ Item {
         width: parent.width
         text: "Scratchpad"
         textFormat: Text.PlainText
-        color: Color.popups.text
+        color: Commons.Color.popups.text
         font.family: Style.font.family
         font.pixelSize: Style.font.title
         font.bold: true
@@ -191,7 +192,7 @@ Item {
         width: parent.width
         text: "Right-click a tile to forget it."
         textFormat: Text.PlainText
-        color: Util.alpha(Color.popups.text, 0.7)
+        color: Util.alpha(Commons.Color.popups.text, 0.7)
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         horizontalAlignment: Text.AlignHCenter
@@ -204,8 +205,8 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width, Style.space(460))
         height: Style.space(52)
-        color: Util.alpha(Color.urgent, revealArea.containsMouse ? 0.34 : 0.20)
-        borderSpec: Border.surfaceSpec("popups", "border", Color.urgent, Math.max(1, Style.space(2)))
+        color: Util.alpha(Commons.Color.urgent, revealArea.containsMouse ? 0.34 : 0.20)
+        borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.urgent, Math.max(1, Style.space(2)))
         radius: Style.cornerRadius
 
         Text {
@@ -222,7 +223,7 @@ Item {
                      + (names.length === 1 ? "it" : "them") + " back"
           }
           textFormat: Text.PlainText
-          color: Color.popups.text
+          color: Commons.Color.popups.text
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           font.bold: true
@@ -246,11 +247,11 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         width: Math.min(parent.width, Style.space(300))
         height: Style.space(46)
-        color: restoreAllProcess.running ? Util.alpha(Color.accent, 0.10)
-             : restoreAllArea.pressed     ? Util.alpha(Color.accent, 0.52)
-             : restoreAllArea.containsMouse ? Util.alpha(Color.accent, 0.44)
-             : Util.alpha(Color.accent, 0.30)
-        borderSpec: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, Style.space(2)))
+        color: restoreAllProcess.running ? Util.alpha(Commons.Color.accent, 0.10)
+             : restoreAllArea.pressed     ? Util.alpha(Commons.Color.accent, 0.52)
+             : restoreAllArea.containsMouse ? Util.alpha(Commons.Color.accent, 0.44)
+             : Util.alpha(Commons.Color.accent, 0.30)
+        borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
         radius: Style.cornerRadius
 
         Text {
@@ -259,7 +260,7 @@ Item {
                 ? "Restoring…"
                 : "Restore all " + root.restorableCount + " apps"
           textFormat: Text.PlainText
-          color: Util.alpha(Color.popups.text, restoreAllProcess.running ? 0.6 : 1.0)
+          color: Util.alpha(Commons.Color.popups.text, restoreAllProcess.running ? 0.6 : 1.0)
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           font.bold: true
@@ -289,16 +290,16 @@ Item {
 
             width: tiles.tileWidth
             height: Style.space(150)
-            color: Util.alpha(Color.popups.background, 0.92)
-            borderSpec: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, Style.space(2)))
+            color: Util.alpha(Commons.Color.popups.background, 0.92)
+            borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
             radius: Style.cornerRadius
 
             Rectangle {
               anchors.fill: parent
               radius: Style.cornerRadius
               visible: tileArea.containsMouse
-              color: tileArea.pressed ? Style.pressedFillFor(Color.popups.text, Color.accent)
-                                      : Style.hoverFillFor(Color.popups.text, Color.accent)
+              color: tileArea.pressed ? Style.pressedFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                                      : Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
             }
 
             Column {
@@ -324,7 +325,7 @@ Item {
                   visible: parent.children[0].status !== Image.Ready
                   text: modelData.glyph || "󰣆"
                   textFormat: Text.PlainText
-                  color: Color.popups.text
+                  color: Commons.Color.popups.text
                   font.family: Style.font.family
                   font.pixelSize: Style.font.display
                 }
@@ -334,7 +335,7 @@ Item {
                 width: parent.width
                 text: modelData.label || modelData.name || "App"
                 textFormat: Text.PlainText
-                color: Color.popups.text
+                color: Commons.Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
@@ -352,8 +353,8 @@ Item {
                           ? modelData.w + " × " + modelData.h
                           : "Start"
                 textFormat: Text.PlainText
-                color: modelData.restorable ? Util.alpha(Color.popups.text, 0.55)
-                                            : Util.alpha(Color.urgent, 0.95)
+                color: modelData.restorable ? Util.alpha(Commons.Color.popups.text, 0.55)
+                                            : Util.alpha(Commons.Color.urgent, 0.95)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 horizontalAlignment: Text.AlignHCenter
@@ -369,14 +370,14 @@ Item {
               z: 2
               visible: tileArea.containsMouse || dismissArea.containsMouse
                        || !modelData.restorable
-              color: dismissArea.containsMouse ? Util.alpha(Color.urgent, 0.85)
-                                               : Util.alpha(Color.popups.text, 0.18)
+              color: dismissArea.containsMouse ? Util.alpha(Commons.Color.urgent, 0.85)
+                                               : Util.alpha(Commons.Color.popups.text, 0.18)
 
               Text {
                 anchors.centerIn: parent
                 text: "×"
                 textFormat: Text.PlainText
-                color: Color.popups.text
+                color: Commons.Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
               }
@@ -414,7 +415,7 @@ Item {
         text: root.missingSummary + " — moves aren't saved until every app is "
               + "back. Dismiss a tile with × if you don't want it any more."
         textFormat: Text.PlainText
-        color: Util.alpha(Color.popups.text, 0.5)
+        color: Util.alpha(Commons.Color.popups.text, 0.5)
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         horizontalAlignment: Text.AlignHCenter

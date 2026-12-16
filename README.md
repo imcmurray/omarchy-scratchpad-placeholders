@@ -103,7 +103,7 @@ Then rescan if the overlay does not appear:
 
 ```sh
 omarchy-shell shell rescanPlugins
-omarchy plugin list | grep ianm.scratchpad
+omarchy plugin list | grep ianm.scratchpad-placeholders
 ```
 
 ## Usage
@@ -123,7 +123,7 @@ does not rewrite Hyprland config or other user files.
 ## Remove
 
 ```sh
-omarchy plugin remove ianm.scratchpad
+omarchy plugin remove ianm.scratchpad-placeholders
 ```
 
 Optional cleanup of remembered apps:
